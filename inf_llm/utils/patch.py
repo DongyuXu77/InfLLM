@@ -13,6 +13,10 @@ def huggingface_forward(forward):
         **kwargs,
     ):
         assert not output_attentions
+        from transformers.models.qwen2.modeling_qwen2 import Qwen2Attention
+        if isinstance(self, Qwen2Attention):
+            self.num_heads = self.config.num_attention_heads
+            self.num_key_value_heads = self.config.num_key_value_heads
         ret = forward(
             self, hidden_states, hidden_states,
             position_ids, use_cache, past_key_value,
@@ -24,7 +28,8 @@ def huggingface_forward(forward):
         else:
             o = ret
             pkv = None
-
+        if isinstance(self, Qwen2Attention):
+            return o, pkv
         return o, None, pkv
 
     return hf_forward
@@ -109,8 +114,8 @@ def patch_hf(
             )
 
             hidden_states = layer_outputs[0]
-
-            if use_cache:
+            from transformers.models.qwen2.modeling_qwen2 import Qwen2Model
+            if use_cache and not isinstance(self, Qwen2Model):
                 _cache = layer_outputs[2 if output_attentions else 1]
                 pkv = pkv + (_cache,)
 
@@ -133,7 +138,10 @@ def patch_hf(
         )
 
     forward = huggingface_forward(ATTN_FORWRAD[attn_type](**attn_kwargs))
-
+    try:
+        hf_rope = model.model.layers[0].self_attn.rotary_emb
+    except:
+        pass
     if isinstance(model, LlamaForCausalLM):
         Attention = model.model.layers[0].self_attn.__class__
         Model = model.model.__class__
@@ -143,13 +151,14 @@ def patch_hf(
     elif isinstance(model, Qwen2ForCausalLM):
         Attention = model.model.layers[0].self_attn.__class__
         Model = model.model.__class__
+        hf_rope = model.model.rotary_emb
+        hf_rope.dim = getattr(hf_rope.config, "head_dim", None) or hf_rope.config.hidden_size // hf_rope.config.num_attention_heads
     elif model.__class__.__name__ == "MiniCPMForCausalLM":
         Attention = model.model.layers[0].self_attn.__class__
         Model = model.model.__class__
     else:
         raise ValueError("Only supports llama, mistral and qwen2 models.")
 
-    hf_rope = model.model.layers[0].self_attn.rotary_emb 
     base = base if base is not None else hf_rope.base
     distance_scale = distance_scale if distance_scale is not None else 1.0
     rope = RotaryEmbeddingESM(
